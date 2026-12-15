@@ -1,0 +1,441 @@
+name: Build APK
+
+# スマホのGitHubでこの1ファイルだけ置けばAPKが作れるワークフロー。
+# 実行すると、アプリのソースをその場で生成してビルドします。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Generate project
+        run: |
+          mkdir ExtraDim
+          cd ExtraDim
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ExtraDim"
+          include ':app'
+          EOF_FILE
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.example.dimmer'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.example.dimmer'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="もっと暗く"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- アプリを閉じる(タスクを消す)とサービスも止まり、暗さは元に戻る -->
+                  <service
+                      android:name=".DimService"
+                      android:exported="false"
+                      android:stopWithTask="true"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="screen_dimmer_overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/dimmer
+          cat > app/src/main/java/com/example/dimmer/DimService.java <<'EOF_FILE'
+          package com.example.dimmer;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.view.WindowManager;
+
+          /** 画面全体に黒い半透明レイヤーを重ねて、標準より暗くするサービス。 */
+          public class DimService extends Service {
+
+              public static final String ACTION_STOP = "com.example.dimmer.STOP";
+              public static final String EXTRA_LEVEL = "level";
+              /** 暗さの上限(%)。Android 12以降はこれを超えると下のアプリが操作できなくなるため 80 に固定。 */
+              public static final int MAX_LEVEL = 80;
+
+              private static final String CHANNEL_ID = "dim";
+              private static final int NOTIFICATION_ID = 1;
+              private static volatile boolean running = false;
+
+              public static boolean isRunning() {
+                  return running;
+              }
+
+              private WindowManager windowManager;
+              private View overlay;
+              private WindowManager.LayoutParams params;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      shutdown();
+                      return START_NOT_STICKY;
+                  }
+
+                  startAsForeground();
+
+                  if (!Settings.canDrawOverlays(this)) {
+                      shutdown();
+                      return START_NOT_STICKY;
+                  }
+
+                  int level = intent != null ? intent.getIntExtra(EXTRA_LEVEL, 50) : 50;
+                  try {
+                      showOverlay(level);
+                      running = true;
+                  } catch (RuntimeException e) {
+                      shutdown();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void showOverlay(int level) {
+                  float alpha = Math.max(0, Math.min(level, MAX_LEVEL)) / 100f;
+                  if (overlay == null) {
+                      overlay = new View(this);
+                      overlay.setBackgroundColor(Color.BLACK);
+
+                      params = new WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                      | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                      | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                      | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                              PixelFormat.TRANSLUCENT);
+                      params.alpha = alpha;
+                      if (Build.VERSION.SDK_INT >= 28) {
+                          params.layoutInDisplayCutoutMode =
+                                  WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      }
+                      windowManager.addView(overlay, params);
+                  } else {
+                      params.alpha = alpha;
+                      windowManager.updateViewLayout(overlay, params);
+                  }
+              }
+
+              private void removeOverlay() {
+                  if (overlay != null) {
+                      try {
+                          windowManager.removeView(overlay);
+                      } catch (RuntimeException ignored) {
+                      }
+                      overlay = null;
+                  }
+              }
+
+              private void startAsForeground() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          CHANNEL_ID, "画面を暗くしています", NotificationManager.IMPORTANCE_LOW));
+
+                  int piFlags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+                  PendingIntent open = PendingIntent.getActivity(
+                          this, 0, new Intent(this, MainActivity.class), piFlags);
+                  PendingIntent stop = PendingIntent.getService(
+                          this, 1, new Intent(this, DimService.class).setAction(ACTION_STOP), piFlags);
+
+                  Notification.Action stopAction = new Notification.Action.Builder(
+                          Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                          "元に戻す", stop).build();
+
+                  Notification n = new Notification.Builder(this, CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.ic_menu_view)
+                          .setContentTitle("画面を暗くしています")
+                          .setContentText("タップで調整 / 「元に戻す」で解除")
+                          .setContentIntent(open)
+                          .addAction(stopAction)
+                          .setOngoing(true)
+                          .build();
+
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  } else {
+                      startForeground(NOTIFICATION_ID, n);
+                  }
+              }
+
+              private void shutdown() {
+                  removeOverlay();
+                  running = false;
+                  stopForeground(STOP_FOREGROUND_REMOVE);
+                  stopSelf();
+              }
+
+              /** アプリをタスク一覧から消したら、すぐ元の明るさに戻す。 */
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  shutdown();
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              @Override
+              public void onDestroy() {
+                  removeOverlay();
+                  running = false;
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/dimmer
+          cat > app/src/main/java/com/example/dimmer/MainActivity.java <<'EOF_FILE'
+          package com.example.dimmer;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+
+              private static final String PREFS = "dim";
+              private static final String KEY_LEVEL = "level";
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private SharedPreferences prefs;
+              private SeekBar seek;
+              private TextView percent;
+              private TextView status;
+              private Button toggle;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+                  int pad = dp(24);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("もっと暗く");
+                  title.setTextSize(28);
+                  title.setGravity(Gravity.CENTER);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  status.setTextSize(16);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, dp(8), 0, dp(24));
+                  root.addView(status);
+
+                  percent = new TextView(this);
+                  percent.setTextSize(22);
+                  percent.setGravity(Gravity.CENTER);
+                  root.addView(percent);
+
+                  seek = new SeekBar(this);
+                  seek.setMax(DimService.MAX_LEVEL);
+                  seek.setProgress(prefs.getInt(KEY_LEVEL, 50));
+                  seek.setPadding(dp(8), dp(16), dp(8), dp(16));
+                  root.addView(seek);
+
+                  toggle = new Button(this);
+                  toggle.setTextSize(18);
+                  root.addView(toggle);
+
+                  TextView note = new TextView(this);
+                  note.setText("このアプリを閉じる(タスクを消す)と、自動で元の明るさに戻ります。"
+                          + "通知の「元に戻す」でもすぐ解除できます。");
+                  note.setTextSize(13);
+                  note.setPadding(0, dp(24), 0, 0);
+                  root.addView(note);
+
+                  setContentView(root);
+
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                          percent.setText("暗さ " + progress + "%");
+                          prefs.edit().putInt(KEY_LEVEL, progress).apply();
+                          if (fromUser && DimService.isRunning()) {
+                              sendLevel(progress);
+                          }
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar bar) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar bar) {
+                      }
+                  });
+                  percent.setText("暗さ " + seek.getProgress() + "%");
+
+                  toggle.setOnClickListener(v -> {
+                      if (DimService.isRunning()) {
+                          stopService(new Intent(this, DimService.class));
+                          handler.postDelayed(this::refresh, 300);
+                          refresh();
+                      } else {
+                          start();
+                      }
+                  });
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+              }
+
+              private void start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "「他のアプリの上に重ねて表示」を許可してください",
+                              Toast.LENGTH_LONG).show();
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  sendLevel(seek.getProgress());
+                  handler.postDelayed(this::refresh, 400);
+              }
+
+              private void sendLevel(int level) {
+                  startForegroundService(new Intent(this, DimService.class)
+                          .putExtra(DimService.EXTRA_LEVEL, level));
+              }
+
+              private void refresh() {
+                  boolean on = DimService.isRunning();
+                  status.setText(on ? "暗くしています" : "停止中(いつもの明るさ)");
+                  toggle.setText(on ? "元に戻す" : "暗くする");
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+          }
+          EOF_FILE
+
+      - name: Build debug APK
+        working-directory: ExtraDim
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExtraDim-apk
+          path: ExtraDim/app/build/outputs/apk/debug/app-debug.apk
